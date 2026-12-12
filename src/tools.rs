@@ -41,13 +41,13 @@ pub struct NtfyEndpoint {
 #[orca_struct(args)]
 #[serde(rename_all = "camelCase")]
 pub struct NtfySendArgs {
-    /// Registered endpoint name (see `ntfy.list`).
+    #[orca(description = "Registered endpoint name (see `ntfy.list`).")]
     #[arg(long)]
     pub endpoint: String,
-    /// Message body.
+    #[orca(description = "Message body.")]
     #[arg(long)]
     pub message: String,
-    /// Optional title.
+    #[orca(description = "Optional title.")]
     #[arg(long)]
     pub title: Option<String>,
 }
@@ -59,10 +59,13 @@ pub struct NtfySendOutput {
     pub ok: bool,
 }
 
-/// Send a raw ntfy message via a registered endpoint. Bypasses the routing
-/// engine — use `notify.send` for normal operator notifications. Useful for
-/// smoke-testing a freshly-added endpoint.
-#[orca_tool(domain = "ntfy", verb = "send", role = "admin")]
+#[orca_tool(
+    id = "01a267fd-a668-7434-9989-03d649cd4ce8",
+    domain = "ntfy",
+    verb = "send",
+    role = "admin",
+    description = "Send a raw ntfy message via a registered endpoint. Bypasses the routing engine — use `notify.send` for normal operator notifications. Useful for smoke-testing a freshly-added endpoint."
+)]
 async fn ntfy_send(args: NtfySendArgs, _ctx: &ToolCtx) -> Result<NtfySendOutput> {
     let row = endpoint_db::get(&args.endpoint)?
         .with_context(|| format!("ntfy endpoint '{}' not registered", args.endpoint))?;
