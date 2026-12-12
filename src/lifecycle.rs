@@ -90,10 +90,12 @@ pub struct NtfyInstallOutput {
     pub log: String,
 }
 
-/// **Provision a self-hosted ntfy server** by bringing up the Compose stack.
-/// The bundled `compose.yml` mounts `/etc/ntfy` (config) + `/var/cache/ntfy`
-/// (message db) as persistent volumes and exposes port 80.
-#[orca_tool(domain = "ntfy", verb = "install")]
+#[orca_tool(
+    id = "01a267fd-a668-7a05-9b0c-3cabc170767a",
+    domain = "ntfy",
+    verb = "install",
+    description = "**Provision a self-hosted ntfy server** by bringing up the Compose stack. The bundled `compose.yml` mounts `/etc/ntfy` (config) + `/var/cache/ntfy` (message db) as persistent volumes and exposes port 80."
+)]
 async fn ntfy_install(args: NtfyInstallArgs, _ctx: &ToolCtx) -> Result<NtfyInstallOutput> {
     let output = run(Command::new("docker")
         .arg("compose")
@@ -153,9 +155,12 @@ pub struct NtfyUpdateOutput {
     pub log: String,
 }
 
-/// **Update a self-hosted ntfy server** to the head of a release channel:
-/// re-pulls the channel image tag and recreates the container from Compose.
-#[orca_tool(domain = "ntfy", verb = "upgrade")]
+#[orca_tool(
+    id = "01a267fd-a668-7435-8f01-42f12a2ab500",
+    domain = "ntfy",
+    verb = "upgrade",
+    description = "**Update a self-hosted ntfy server** to the head of a release channel: re-pulls the channel image tag and recreates the container from Compose."
+)]
 async fn ntfy_update(args: NtfyUpdateArgs, _ctx: &ToolCtx) -> Result<NtfyUpdateOutput> {
     let tag = args.channel.image_tag();
     let image = format!("binwiederhier/ntfy:{tag}");
