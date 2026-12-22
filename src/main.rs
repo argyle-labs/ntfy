@@ -25,5 +25,5 @@ fn main() -> plugin_toolkit::anyhow::Result<()> {
         .tools(["ntfy."])
         .service(ntfy::NtfyServiceBackend::new("ntfy"))
         .notify(ntfy::NtfyProvider)
-        .serve()
+        .serve(&plugin_toolkit::tool_registry::INVENTORY_DISPATCHER)
 }
