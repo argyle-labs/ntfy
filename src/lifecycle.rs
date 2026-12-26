@@ -1,5 +1,3 @@
-#![allow(clippy::disallowed_types)]
-
 use plugin_toolkit::prelude::*;
 use plugin_toolkit::process::Command;
 
