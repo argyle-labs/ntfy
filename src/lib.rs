@@ -1,6 +1,6 @@
 //! ntfy.sh-compatible push notification client + orca-managed endpoint
 //! registry. The plugin owns:
-//!   - the [`Client`] + [`Message`] HTTP primitives,
+//!   - the [`NtfyClient`] + [`NtfyMessage`] HTTP primitives,
 //!   - a [`backend::NtfyBackend`] that implements `notifications::Backend`,
 //!   - a [`NtfyServiceBackend`] that implements `ServiceBackend`, for
 //!     deploy/backup/restore of the ntfy server itself,
@@ -74,13 +74,13 @@ impl ServiceBackend for NtfyServiceBackend {
 /// Stable connection config. Cheap to clone (`base` + `topic` + optional
 /// bearer token).
 #[derive(Debug, Clone)]
-pub struct Config {
+pub struct NtfyConfig {
     pub base_url: String,
     pub topic: String,
     pub token: Option<String>,
 }
 
-impl Config {
+impl NtfyConfig {
     pub fn new(base_url: impl Into<String>, topic: impl Into<String>) -> Self {
         Self {
             base_url: base_url.into(),
@@ -123,10 +123,10 @@ impl From<HttpError> for NtfyError {
 
 /// Per-message attributes. Optional; only `message` is required.
 #[derive(Debug, Clone, Default)]
-pub struct Message<'a> {
+pub struct NtfyMessage<'a> {
     pub message: &'a str,
     pub title: Option<&'a str>,
-    pub priority: Option<Priority>,
+    pub priority: Option<NtfyPriority>,
     pub tags: Vec<&'a str>,
     pub click: Option<&'a str>,
     /// Override the configured topic for this single call.
@@ -141,7 +141,7 @@ pub struct Message<'a> {
 #[orca(description = "ntfy priority levels. Wire format is the lowercase name.")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-pub enum Priority {
+pub enum NtfyPriority {
     Min,
     Low,
     Default,
@@ -149,14 +149,14 @@ pub enum Priority {
     Urgent,
 }
 
-impl Priority {
+impl NtfyPriority {
     fn as_header(self) -> &'static str {
         match self {
-            Priority::Min => "min",
-            Priority::Low => "low",
-            Priority::Default => "default",
-            Priority::High => "high",
-            Priority::Urgent => "urgent",
+            NtfyPriority::Min => "min",
+            NtfyPriority::Low => "low",
+            NtfyPriority::Default => "default",
+            NtfyPriority::High => "high",
+            NtfyPriority::Urgent => "urgent",
         }
     }
 }
@@ -169,25 +169,25 @@ pub struct SendResult {
 }
 
 #[derive(Clone)]
-pub struct Client {
-    cfg: Config,
+pub struct NtfyClient {
+    cfg: NtfyConfig,
     http: HttpClient,
 }
 
-impl Client {
-    pub fn new(cfg: Config) -> Self {
+impl NtfyClient {
+    pub fn new(cfg: NtfyConfig) -> Self {
         Self {
             cfg,
             http: HttpClient::new(),
         }
     }
 
-    pub fn with_http(cfg: Config, http: HttpClient) -> Self {
+    pub fn with_http(cfg: NtfyConfig, http: HttpClient) -> Self {
         Self { cfg, http }
     }
 
     /// Send a notification.
-    pub async fn send(&self, msg: Message<'_>) -> Result<SendResult, NtfyError> {
+    pub async fn send(&self, msg: NtfyMessage<'_>) -> Result<SendResult, NtfyError> {
         if msg.message.is_empty() {
             return Err(NtfyError::Http(HttpError::InvalidUrl(
                 "missing message".into(),
@@ -238,9 +238,9 @@ impl Client {
 
     /// Convenience for health-watch loops: low-priority "ok" ping.
     pub async fn heartbeat(&self, topic_override: Option<&str>) -> Result<SendResult, NtfyError> {
-        self.send(Message {
+        self.send(NtfyMessage {
             message: "ok",
-            priority: Some(Priority::Low),
+            priority: Some(NtfyPriority::Low),
             topic_override,
             ..Default::default()
         })
@@ -270,11 +270,11 @@ pub(crate) fn resolve_stored_token(name: &str) -> Option<String> {
 /// Build an [`NtfyBackend`] from a db row and register it with the global
 /// `notifications` dispatcher. Used at daemon startup via [`bootstrap`].
 pub fn register_endpoint(row: &tools::EndpointRow) {
-    let mut cfg = Config::new(row.base_url.clone(), row.topic.clone());
+    let mut cfg = NtfyConfig::new(row.base_url.clone(), row.topic.clone());
     if let Some(t) = resolve_stored_token(&row.name) {
         cfg = cfg.with_token(t);
     }
-    let backend = NtfyBackend::new(row.name.clone(), Client::new(cfg));
+    let backend = NtfyBackend::new(row.name.clone(), NtfyClient::new(cfg));
     plugin_toolkit::notify::register_backend(Arc::new(backend));
 }
 
@@ -307,11 +307,11 @@ fn enabled_endpoints() -> Vec<tools::EndpointRow> {
 /// any db error or a missing/unregistered endpoint.
 fn backend_for(name: &str) -> Option<NtfyBackend> {
     let row = tools::endpoint_db::get(name).ok()??;
-    let mut cfg = Config::new(row.base_url, row.topic);
+    let mut cfg = NtfyConfig::new(row.base_url, row.topic);
     if let Some(t) = resolve_stored_token(&row.name) {
         cfg = cfg.with_token(t);
     }
-    Some(NtfyBackend::new(row.name, Client::new(cfg)))
+    Some(NtfyBackend::new(row.name, NtfyClient::new(cfg)))
 }
 
 /// Typed `notify` facet for the [`Plugin`](plugin_toolkit::plugin::Plugin)
@@ -364,12 +364,12 @@ mod tests {
             .respond_with(ResponseTemplate::new(200))
             .mount(&server)
             .await;
-        let c = Client::new(Config::new(server.uri(), "homelab").with_token("abc"));
+        let c = NtfyClient::new(NtfyConfig::new(server.uri(), "homelab").with_token("abc"));
         let r = c
-            .send(Message {
+            .send(NtfyMessage {
                 message: "disk full",
                 title: Some("alert"),
-                priority: Some(Priority::High),
+                priority: Some(NtfyPriority::High),
                 tags: vec!["warn", "urgent"],
                 ..Default::default()
             })
@@ -388,7 +388,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200))
             .mount(&server)
             .await;
-        let c = Client::new(Config::new(server.uri(), "topic"));
+        let c = NtfyClient::new(NtfyConfig::new(server.uri(), "topic"));
         let r = c.heartbeat(None).await.unwrap();
         assert!(r.ok);
     }
@@ -401,8 +401,8 @@ mod tests {
             .respond_with(ResponseTemplate::new(200))
             .mount(&server)
             .await;
-        let c = Client::new(Config::new(server.uri(), "default-topic"));
-        c.send(Message {
+        let c = NtfyClient::new(NtfyConfig::new(server.uri(), "default-topic"));
+        c.send(NtfyMessage {
             message: "x",
             topic_override: Some("other"),
             ..Default::default()

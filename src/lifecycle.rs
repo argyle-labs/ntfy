@@ -15,7 +15,7 @@ use plugin_toolkit::process::Command;
 #[serde(crate = "plugin_toolkit::serde")]
 #[schemars(crate = "plugin_toolkit::schemars")]
 #[serde(rename_all = "lowercase")]
-pub enum Channel {
+pub enum NtfyChannel {
     /// Newest published ntfy release.
     #[default]
     Latest,
@@ -23,12 +23,12 @@ pub enum Channel {
     Stable,
 }
 
-impl Channel {
+impl NtfyChannel {
     /// The container image tag this channel resolves to.
     fn image_tag(self) -> &'static str {
         match self {
-            Channel::Latest => "latest",
-            Channel::Stable => "stable",
+            NtfyChannel::Latest => "latest",
+            NtfyChannel::Stable => "stable",
         }
     }
 }
@@ -107,9 +107,9 @@ fn default_compose() -> String {
 #[schemars(crate = "plugin_toolkit::schemars")]
 pub struct NtfyUpdateArgs {
     /// Release channel to move to. `latest` / `stable`.
-    #[arg(long, value_enum, default_value_t = Channel::Latest)]
+    #[arg(long, value_enum, default_value_t = NtfyChannel::Latest)]
     #[serde(default)]
-    pub channel: Channel,
+    pub channel: NtfyChannel,
     /// Compose file to recreate the container from.
     #[arg(long, default_value = "compose.yml")]
     #[serde(default = "default_compose")]
@@ -169,7 +169,7 @@ mod tests {
 
     #[test]
     fn channel_maps_to_image_tag() {
-        assert_eq!(Channel::Latest.image_tag(), "latest");
-        assert_eq!(Channel::Stable.image_tag(), "stable");
+        assert_eq!(NtfyChannel::Latest.image_tag(), "latest");
+        assert_eq!(NtfyChannel::Stable.image_tag(), "stable");
     }
 }
