@@ -24,10 +24,7 @@ use crate::backend::NtfyBackend;
 use plugin_toolkit::http::{Client as HttpClient, HttpError};
 use plugin_toolkit::prelude::*;
 use plugin_toolkit::secrets;
-use plugin_toolkit::service::{
-    BoxFuture, Routes, Runtime, ServiceBackend, ServiceCapability, ServiceError, ServiceStatus,
-    WorkloadSpec,
-};
+use plugin_toolkit::service::{Runtime, ServiceBackend, ServiceCapability};
 
 /// ntfy's own app backend — deploy/backup/restore of the ntfy server itself.
 /// Distinct from [`backend::NtfyBackend`], which implements
@@ -71,32 +68,6 @@ impl ServiceBackend for NtfyServiceBackend {
     /// cache, not backup state.
     fn data_paths(&self) -> Vec<String> {
         vec!["/etc/ntfy".to_string()]
-    }
-
-    fn workload_spec<'a>(
-        &'a self,
-        _runtime: Runtime,
-        _instance: &'a str,
-        _routes: &'a Routes,
-    ) -> BoxFuture<'a, Result<WorkloadSpec, ServiceError>> {
-        Box::pin(async move { Err(ServiceError::unimplemented("ntfy.workload_spec")) })
-    }
-
-    fn configure<'a>(
-        &'a self,
-        _instance: &'a str,
-        _routes: &'a Routes,
-        _config: &'a str,
-    ) -> BoxFuture<'a, Result<(), ServiceError>> {
-        Box::pin(async move { Err(ServiceError::unimplemented("ntfy.configure")) })
-    }
-
-    fn status<'a>(
-        &'a self,
-        _instance: &'a str,
-        _routes: &'a Routes,
-    ) -> BoxFuture<'a, Result<ServiceStatus, ServiceError>> {
-        Box::pin(async move { Err(ServiceError::unimplemented("ntfy.status")) })
     }
 }
 
