@@ -1,7 +1,5 @@
-#![allow(clippy::disallowed_types)]
-
 use plugin_toolkit::prelude::*;
-use plugin_toolkit::process::{Command, Output};
+use plugin_toolkit::process::Command;
 
 /// Release channel for `ntfy.upgrade`. Maps to an image tag on
 /// `binwiederhier/ntfy`.
@@ -33,26 +31,6 @@ impl Channel {
             Channel::Stable => "stable",
         }
     }
-}
-
-/// Run a command, capturing output, and map a non-zero exit to an error that
-/// carries stderr — the lifecycle tools surface the runtime's own message
-/// rather than a bare exit code.
-async fn run(cmd: Command) -> Result<Output> {
-    let output = cmd
-        .output()
-        .await
-        .with_context(|| "failed to spawn command".to_string())?;
-    if !output.status.success {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let code = output
-            .status
-            .code
-            .map(|c| c.to_string())
-            .unwrap_or_else(|| "signal".to_string());
-        bail!("command failed (exit {}): {}", code, stderr.trim());
-    }
-    Ok(output)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -97,16 +75,17 @@ pub struct NtfyInstallOutput {
     description = "**Provision a self-hosted ntfy server** by bringing up the Compose stack. The bundled `compose.yml` mounts `/etc/ntfy` (config) + `/var/cache/ntfy` (message db) as persistent volumes and exposes port 80."
 )]
 async fn ntfy_install(args: NtfyInstallArgs, _ctx: &ToolCtx) -> Result<NtfyInstallOutput> {
-    let output = run(Command::new("docker")
+    let stdout = Command::new("docker")
         .arg("compose")
         .arg("-f")
         .arg(&args.compose_file)
         .arg("up")
-        .arg("-d"))
-    .await?;
+        .arg("-d")
+        .run_checked()
+        .await?;
     Ok(NtfyInstallOutput {
         provisioned: true,
-        log: String::from_utf8_lossy(&output.stdout).into_owned(),
+        log: String::from_utf8_lossy(&stdout).into_owned(),
     })
 }
 
@@ -164,18 +143,23 @@ pub struct NtfyUpdateOutput {
 async fn ntfy_update(args: NtfyUpdateArgs, _ctx: &ToolCtx) -> Result<NtfyUpdateOutput> {
     let tag = args.channel.image_tag();
     let image = format!("binwiederhier/ntfy:{tag}");
-    run(Command::new("docker").arg("pull").arg(&image)).await?;
-    let output = run(Command::new("docker")
+    Command::new("docker")
+        .arg("pull")
+        .arg(&image)
+        .run_checked()
+        .await?;
+    let stdout = Command::new("docker")
         .arg("compose")
         .arg("-f")
         .arg(&args.compose_file)
         .arg("up")
-        .arg("-d"))
-    .await?;
+        .arg("-d")
+        .run_checked()
+        .await?;
     Ok(NtfyUpdateOutput {
         updated: true,
         image_tag: tag.to_string(),
-        log: String::from_utf8_lossy(&output.stdout).into_owned(),
+        log: String::from_utf8_lossy(&stdout).into_owned(),
     })
 }
 
