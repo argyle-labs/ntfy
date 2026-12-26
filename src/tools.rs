@@ -18,7 +18,7 @@
 
 use plugin_toolkit::prelude::*;
 
-use crate::{resolve_stored_token, Client, Config, Message};
+use crate::{resolve_stored_token, NtfyClient, NtfyConfig, NtfyMessage};
 
 // ═══════════════════════════════════════════════════════════════════════════
 // ntfy.{list,detail,create,update,delete} — endpoint registry CRUD.
@@ -69,13 +69,13 @@ pub struct NtfySendOutput {
 async fn ntfy_send(args: NtfySendArgs, _ctx: &ToolCtx) -> Result<NtfySendOutput> {
     let row = endpoint_db::get(&args.endpoint)?
         .with_context(|| format!("ntfy endpoint '{}' not registered", args.endpoint))?;
-    let mut cfg = Config::new(row.base_url, row.topic);
+    let mut cfg = NtfyConfig::new(row.base_url, row.topic);
     if let Some(t) = resolve_stored_token(&args.endpoint) {
         cfg = cfg.with_token(t);
     }
-    let client = Client::new(cfg);
+    let client = NtfyClient::new(cfg);
     let r = client
-        .send(Message {
+        .send(NtfyMessage {
             message: &args.message,
             title: args.title.as_deref(),
             ..Default::default()

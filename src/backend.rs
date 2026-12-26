@@ -5,16 +5,16 @@
 use plugin_toolkit::notify::{Backend, BackendError, Event, EventClass, MessageRef, Severity};
 use plugin_toolkit::prelude::*;
 
-use crate::{Client, Message, Priority};
+use crate::{NtfyClient, NtfyMessage, NtfyPriority};
 
 /// One ntfy endpoint exposed as a notification backend.
 pub struct NtfyBackend {
     name: String,
-    client: Client,
+    client: NtfyClient,
 }
 
 impl NtfyBackend {
-    pub fn new(name: impl Into<String>, client: Client) -> Self {
+    pub fn new(name: impl Into<String>, client: NtfyClient) -> Self {
         Self {
             name: name.into(),
             client,
@@ -50,9 +50,9 @@ impl Backend for NtfyBackend {
 
     async fn emit(&self, event: &Event) -> Result<MessageRef, BackendError> {
         let priority = match event.severity {
-            Severity::Info => Priority::Default,
-            Severity::Warn => Priority::High,
-            Severity::Error | Severity::Critical => Priority::Urgent,
+            Severity::Info => NtfyPriority::Default,
+            Severity::Warn => NtfyPriority::High,
+            Severity::Error | Severity::Critical => NtfyPriority::Urgent,
         };
         let tags = vec![severity_emoji(event.severity), class_emoji(event.class)];
 
@@ -79,7 +79,7 @@ impl Backend for NtfyBackend {
 
         let result = self
             .client
-            .send(Message {
+            .send(NtfyMessage {
                 message: &body,
                 title: Some(&event.title),
                 priority: Some(priority),
