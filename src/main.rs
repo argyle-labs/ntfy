@@ -21,7 +21,6 @@ use ntfy as _;
 
 fn main() -> plugin_toolkit::anyhow::Result<()> {
     Plugin::named("ntfy")
-        .version(env!("CARGO_PKG_VERSION"))
         .tools(["ntfy."])
         .service(ntfy::NtfyServiceBackend::new("ntfy"))
         .notify(ntfy::NtfyProvider)
