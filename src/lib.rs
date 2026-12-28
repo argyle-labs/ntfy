@@ -137,9 +137,8 @@ pub struct NtfyMessage<'a> {
     pub markdown: bool,
 }
 
-#[orca_struct]
+#[orca_struct(eq, copy)]
 #[orca(description = "ntfy priority levels. Wire format is the lowercase name.")]
-#[derive(Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum NtfyPriority {
     Min,
