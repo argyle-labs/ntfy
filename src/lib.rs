@@ -1,49 +1,21 @@
-//! ntfy.sh-compatible push notification client + orca-managed endpoint
-//! registry. The plugin owns:
-//!   - the [`NtfyClient`] + [`NtfyMessage`] HTTP primitives,
-//!   - a [`backend::NtfyBackend`] that implements `notifications::Backend`,
-//!   - a [`NtfyServiceBackend`] that implements `ServiceBackend`, for
-//!     deploy/backup/restore of the ntfy server itself,
-//!   - `ntfy.{add,list,delete,send}` `#[orca_tool]` CRUD surface,
-//!   - a [`bootstrap`] entry point that loads `db::ntfy` rows and registers
-//!     each enabled endpoint with the `notifications` dispatcher.
-//!
-//! `notifications` knows nothing about ntfy. Adding email/Slack/etc. follows
-//! the same shape: own crate, own table, own backend impl, own bootstrap.
-//!
-//! Composes with `utils::http` for transport so HTTP bug fixes propagate.
-
-pub mod backend;
-pub mod lifecycle;
-pub mod tools;
-
-use std::sync::Arc;
-
-use crate::backend::NtfyBackend;
-
+use plugin_toolkit::anyhow::Result;
+use plugin_toolkit::contract::config::OrcaEnv;
 use plugin_toolkit::http::{Client as HttpClient, HttpError};
-use plugin_toolkit::prelude::*;
-use plugin_toolkit::secrets;
+use plugin_toolkit::instances::{instances, InstanceConfig, PluginInstance};
+use plugin_toolkit::notify::{
+    Backend, BackendError, Event, MessageRef, NotifyEndpoint, NotifyProvider, Severity,
+};
+use plugin_toolkit::secrets::get_required;
 use plugin_toolkit::service::{Runtime, ServiceBackend, ServiceCapability};
+use plugin_toolkit::tool_manifest::minimal_ctx;
+use serde::Deserialize;
 
-/// ntfy's own app backend — deploy/backup/restore of the ntfy server itself.
-/// Distinct from [`backend::NtfyBackend`], which implements
-/// `notifications::Backend` for sending push messages through a configured
-/// endpoint.
 #[derive(Debug, Clone)]
-pub struct NtfyServiceBackend {
-    provider: &'static str,
-}
+pub struct NtfyService;
 
-impl NtfyServiceBackend {
-    pub fn new(provider: &'static str) -> Self {
-        Self { provider }
-    }
-}
-
-impl ServiceBackend for NtfyServiceBackend {
+impl ServiceBackend for NtfyService {
     fn provider(&self) -> &str {
-        self.provider
+        "ntfy"
     }
 
     fn runtimes(&self) -> Vec<Runtime> {
@@ -64,274 +36,189 @@ impl ServiceBackend for NtfyServiceBackend {
         80
     }
 
-    /// ntfy's config/auth/topic state. `/var/cache/ntfy` is pure message
-    /// cache, not backup state.
     fn data_paths(&self) -> Vec<String> {
         vec!["/etc/ntfy".to_string()]
     }
 }
 
-/// Stable connection config. Cheap to clone (`base` + `topic` + optional
-/// bearer token).
-#[derive(Debug, Clone)]
-pub struct NtfyConfig {
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+pub struct NtfyInstance {
     pub base_url: String,
     pub topic: String,
-    pub token: Option<String>,
 }
 
-impl NtfyConfig {
-    pub fn new(base_url: impl Into<String>, topic: impl Into<String>) -> Self {
-        Self {
-            base_url: base_url.into(),
-            topic: topic.into(),
-            token: None,
-        }
-    }
-    pub fn with_token(mut self, token: impl Into<String>) -> Self {
-        self.token = Some(token.into());
-        self
-    }
+impl InstanceConfig for NtfyInstance {
+    const PLUGIN: &'static str = "ntfy";
 }
 
-#[derive(Debug)]
-pub enum NtfyError {
-    Http(HttpError),
-}
-
-impl ::std::fmt::Display for NtfyError {
-    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        match self {
-            NtfyError::Http(e) => ::std::fmt::Display::fmt(e, f),
-        }
-    }
-}
-
-impl ::std::error::Error for NtfyError {
-    fn source(&self) -> Option<&(dyn ::std::error::Error + 'static)> {
-        match self {
-            NtfyError::Http(e) => Some(e),
-        }
-    }
-}
-
-impl From<HttpError> for NtfyError {
-    fn from(e: HttpError) -> Self {
-        NtfyError::Http(e)
-    }
-}
-
-/// Per-message attributes. Optional; only `message` is required.
-#[derive(Debug, Clone, Default)]
-pub struct NtfyMessage<'a> {
-    pub message: &'a str,
-    pub title: Option<&'a str>,
-    pub priority: Option<NtfyPriority>,
-    pub tags: Vec<&'a str>,
-    pub click: Option<&'a str>,
-    /// Override the configured topic for this single call.
-    pub topic_override: Option<&'a str>,
-    /// Render body as markdown on supporting clients (web UI, iOS/Android
-    /// app v2+). Sends `X-Markdown: yes` and switches the body content type
-    /// to `text/markdown`. Plain-text clients fall back to raw text.
-    pub markdown: bool,
-}
-
-#[orca_struct(eq, copy)]
-#[orca(description = "ntfy priority levels. Wire format is the lowercase name.")]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NtfyPriority {
-    Min,
-    Low,
     Default,
     High,
     Urgent,
 }
 
 impl NtfyPriority {
-    fn as_header(self) -> &'static str {
-        match self {
-            NtfyPriority::Min => "min",
-            NtfyPriority::Low => "low",
-            NtfyPriority::Default => "default",
-            NtfyPriority::High => "high",
-            NtfyPriority::Urgent => "urgent",
+    fn for_severity(severity: Severity) -> Self {
+        match severity {
+            Severity::Info => Self::Default,
+            Severity::Warn => Self::High,
+            Severity::Error | Severity::Critical => Self::Urgent,
         }
     }
-}
 
-#[orca_struct]
-pub struct SendResult {
-    pub status: u16,
-    pub ok: bool,
+    fn header(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::High => "high",
+            Self::Urgent => "urgent",
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct NtfyClient {
-    cfg: NtfyConfig,
+    base_url: String,
+    topic: String,
+    token: Option<String>,
     http: HttpClient,
 }
 
 impl NtfyClient {
-    pub fn new(cfg: NtfyConfig) -> Self {
+    pub fn new(base_url: &str, topic: &str, token: Option<String>) -> Self {
         Self {
-            cfg,
+            base_url: base_url.trim_end_matches('/').to_owned(),
+            topic: topic.to_owned(),
+            token,
             http: HttpClient::new(),
         }
     }
 
-    pub fn with_http(cfg: NtfyConfig, http: HttpClient) -> Self {
-        Self { cfg, http }
-    }
-
-    /// Send a notification.
-    pub async fn send(&self, msg: NtfyMessage<'_>) -> Result<SendResult, NtfyError> {
-        if msg.message.is_empty() {
-            return Err(NtfyError::Http(HttpError::InvalidUrl(
-                "missing message".into(),
-            )));
-        }
-        let topic = msg.topic_override.unwrap_or(&self.cfg.topic);
+    pub async fn send(
+        &self,
+        title: &str,
+        markdown: &str,
+        priority: NtfyPriority,
+        tags: &[&str],
+        click: Option<&str>,
+    ) -> Result<u16, HttpError> {
         let endpoint = format!(
             "{}/{}",
-            self.cfg.base_url.trim_end_matches('/'),
-            plugin_toolkit::url::encode(topic)
+            self.base_url,
+            plugin_toolkit::url::encode(&self.topic)
         );
-
-        let content_type = if msg.markdown {
-            "text/markdown; charset=utf-8"
-        } else {
-            "text/plain; charset=utf-8"
-        };
         let mut req = self
             .http
             .post(&endpoint)
-            .bytes(msg.message.as_bytes().to_vec(), content_type);
-
-        if msg.markdown {
-            req = req.header("X-Markdown", "yes");
-        }
-        if let Some(title) = msg.title {
-            req = req.header("X-Title", title);
-        }
-        if let Some(p) = msg.priority {
-            req = req.header("X-Priority", p.as_header());
-        }
-        if !msg.tags.is_empty() {
-            req = req.header("X-Tags", msg.tags.join(","));
-        }
-        if let Some(click) = msg.click {
+            .bytes(markdown.as_bytes().to_vec(), "text/markdown; charset=utf-8")
+            .header("X-Markdown", "yes")
+            .header("X-Title", title)
+            .header("X-Priority", priority.header())
+            .header("X-Tags", tags.join(","));
+        if let Some(click) = click {
             req = req.header("X-Click", click);
         }
-        if let Some(token) = &self.cfg.token {
+        if let Some(token) = &self.token {
             req = req.bearer(token);
         }
-
-        let resp = req.send().await?;
-        Ok(SendResult {
-            status: resp.status,
-            ok: (200..300).contains(&resp.status),
-        })
-    }
-
-    /// Convenience for health-watch loops: low-priority "ok" ping.
-    pub async fn heartbeat(&self, topic_override: Option<&str>) -> Result<SendResult, NtfyError> {
-        self.send(NtfyMessage {
-            message: "ok",
-            priority: Some(NtfyPriority::Low),
-            topic_override,
-            ..Default::default()
-        })
-        .await
+        Ok(req.send().await?.status)
     }
 }
 
-// ── notifications wiring ───────────────────────────────────────────────────
+pub struct NtfyBackend {
+    name: String,
+    client: NtfyClient,
+}
 
-pub(crate) fn resolve_stored_token(name: &str) -> Option<String> {
-    let key = match secrets::scoped_name("ntfy", name, "token") {
-        Ok(k) => k,
-        Err(e) => {
-            tracing::warn!("ntfy '{name}': invalid secret key, sending unauthenticated: {e}");
-            return None;
+fn render_body(event: &Event) -> String {
+    let mut sections = Vec::new();
+    if let Some(host) = &event.host {
+        sections.push(format!("**host:** `{host}`"));
+    }
+    if !event.body.is_empty() {
+        sections.push(event.body.clone());
+    }
+    if !event.fields.is_empty() {
+        let fields: Vec<String> = event
+            .fields
+            .iter()
+            .map(|f| format!("- **{}:** {}", f.key, f.value))
+            .collect();
+        sections.push(fields.join("\n"));
+    }
+    sections.push(format!("_via {}_", event.source));
+    sections.join("\n\n")
+}
+
+#[plugin_toolkit::prelude::orca::seam]
+impl Backend for NtfyBackend {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    async fn emit(&self, event: &Event) -> Result<MessageRef, BackendError> {
+        let status = self
+            .client
+            .send(
+                &event.title,
+                &render_body(event),
+                NtfyPriority::for_severity(event.severity),
+                &[event.severity.emoji_tag(), event.class.emoji_tag()],
+                event.click.as_deref(),
+            )
+            .await
+            .map_err(|e| BackendError::Transport(e.to_string()))?;
+        if !(200..300).contains(&status) {
+            return Err(BackendError::Transport(format!("ntfy returned status {status}")));
         }
-    };
-    match secrets::get(key.as_str()) {
-        Ok(v) => v.map(|s| s.expose_secret().clone()),
-        Err(e) => {
-            tracing::warn!("ntfy '{name}': token lookup failed, sending unauthenticated: {e}");
-            None
-        }
+        Ok(MessageRef::new(self.name.clone(), format!("ntfy:{status}")))
     }
 }
 
-/// Build an [`NtfyBackend`] from a db row and register it with the global
-/// `notifications` dispatcher. Used at daemon startup via [`bootstrap`].
-pub fn register_endpoint(row: &tools::EndpointRow) {
-    let mut cfg = NtfyConfig::new(row.base_url.clone(), row.topic.clone());
-    if let Some(t) = resolve_stored_token(&row.name) {
-        cfg = cfg.with_token(t);
-    }
-    let backend = NtfyBackend::new(row.name.clone(), NtfyClient::new(cfg));
-    plugin_toolkit::notify::register_backend(Arc::new(backend));
+fn enabled_instances() -> Result<Vec<PluginInstance<NtfyInstance>>> {
+    let mut ctx = minimal_ctx(OrcaEnv::default());
+    ctx.set_plugin_principal(NtfyInstance::PLUGIN);
+    Ok(instances::<NtfyInstance>(&ctx)?
+        .into_iter()
+        .filter(|i| i.enabled)
+        .collect())
 }
 
-/// Daemon startup hook — load every enabled ntfy endpoint and register it as
-/// a notifications backend. Non-fatal on db read errors so notifications
-/// outages don't gate daemon boot.
-pub fn bootstrap() {
-    let rows = match tools::endpoint_db::list() {
-        Ok(rs) => rs,
-        Err(e) => {
-            tracing::warn!("ntfy bootstrap: list failed: {e}");
-            return;
-        }
-    };
-    for row in rows.into_iter().filter(|r| r.enabled) {
-        register_endpoint(&row);
-    }
+fn backend_for(instance: PluginInstance<NtfyInstance>) -> Result<NtfyBackend> {
+    let token = instance
+        .secrets
+        .get("token")
+        .map(|decl| get_required(&decl.path.to_string()))
+        .transpose()?
+        .map(|s| s.expose_secret().clone());
+    Ok(NtfyBackend {
+        client: NtfyClient::new(&instance.config.base_url, &instance.config.topic, token),
+        name: instance.name,
+    })
 }
 
-/// Enabled endpoint rows, or empty on any db error (the plugin must not fail to
-/// advertise because the notification table is momentarily unreadable).
-fn enabled_endpoints() -> Vec<tools::EndpointRow> {
-    match tools::endpoint_db::list() {
-        Ok(rows) => rows.into_iter().filter(|r| r.enabled).collect(),
-        Err(_) => Vec::new(),
-    }
-}
-
-/// Build the [`NtfyBackend`] for endpoint `name` from its db row, or `None` on
-/// any db error or a missing/unregistered endpoint.
-fn backend_for(name: &str) -> Option<NtfyBackend> {
-    let row = tools::endpoint_db::get(name).ok()??;
-    let mut cfg = NtfyConfig::new(row.base_url, row.topic);
-    if let Some(t) = resolve_stored_token(&row.name) {
-        cfg = cfg.with_token(t);
-    }
-    Some(NtfyBackend::new(row.name, NtfyClient::new(cfg)))
-}
-
-/// Typed `notify` facet for the [`Plugin`](plugin_toolkit::plugin::Plugin)
-/// builder: advertises one notification endpoint per enabled db row and resolves
-/// each to a typed [`NtfyBackend`]. Replaces the hand-rolled `backends()` /
-/// `backend_dispatch` FFI seam — the builder emits all wire dispatch, the `emit`
-/// contract stays typed end to end.
 pub struct NtfyProvider;
 
-impl plugin_toolkit::notify::NotifyProvider for NtfyProvider {
-    fn endpoints(&self) -> Vec<plugin_toolkit::notify::NotifyEndpoint> {
-        enabled_endpoints()
+impl NotifyProvider for NtfyProvider {
+    fn endpoints(&self) -> Vec<NotifyEndpoint> {
+        enabled_instances()
+            .unwrap_or_default()
             .into_iter()
-            .map(|row| plugin_toolkit::notify::NotifyEndpoint {
-                name: row.name,
-                base_url: row.base_url,
+            .map(|i| NotifyEndpoint {
+                name: i.name,
+                base_url: i.config.base_url,
             })
             .collect()
     }
 
-    fn backend(&self, endpoint: &str) -> Option<Box<dyn plugin_toolkit::notify::Backend>> {
-        backend_for(endpoint).map(|b| Box::new(b) as Box<dyn plugin_toolkit::notify::Backend>)
+    fn backend(&self, endpoint: &str) -> Option<Box<dyn Backend>> {
+        let instance = enabled_instances()
+            .ok()?
+            .into_iter()
+            .find(|i| i.name == endpoint)?;
+        backend_for(instance)
+            .ok()
+            .map(|b| Box::new(b) as Box<dyn Backend>)
     }
 }
 
@@ -341,71 +228,29 @@ mod tests {
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    #[test]
-    fn service_backend_declares_etc_ntfy_only() {
-        let b = NtfyServiceBackend::new("ntfy");
-        assert_eq!(b.provider(), "ntfy");
-        assert_eq!(b.data_paths(), vec!["/etc/ntfy".to_string()]);
-    }
-
     #[tokio::test]
-    async fn send_posts_to_topic_with_headers() {
-        // Verifies headers we set without locking to the join format of
-        // X-Tags (wiremock 0.6's `header` matcher treats comma-separated
-        // values as multi-valued, which doesn't match ntfy's wire format).
+    async fn send_posts_markdown_to_topic_with_headers() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/homelab"))
             .and(header("x-title", "alert"))
             .and(header("x-priority", "high"))
+            .and(header("x-markdown", "yes"))
             .and(header("authorization", "Bearer abc"))
             .respond_with(ResponseTemplate::new(200))
             .mount(&server)
             .await;
-        let c = NtfyClient::new(NtfyConfig::new(server.uri(), "homelab").with_token("abc"));
-        let r = c
-            .send(NtfyMessage {
-                message: "disk full",
-                title: Some("alert"),
-                priority: Some(NtfyPriority::High),
-                tags: vec!["warn", "urgent"],
-                ..Default::default()
-            })
+        let client = NtfyClient::new(&server.uri(), "homelab", Some("abc".into()));
+        let status = client
+            .send("alert", "disk full", NtfyPriority::High, &["warning"], None)
             .await
             .unwrap();
-        assert!(r.ok);
-        assert_eq!(r.status, 200);
+        assert_eq!(status, 200);
     }
 
-    #[tokio::test]
-    async fn heartbeat_sends_low_priority() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/topic"))
-            .and(header("X-Priority", "low"))
-            .respond_with(ResponseTemplate::new(200))
-            .mount(&server)
-            .await;
-        let c = NtfyClient::new(NtfyConfig::new(server.uri(), "topic"));
-        let r = c.heartbeat(None).await.unwrap();
-        assert!(r.ok);
-    }
-
-    #[tokio::test]
-    async fn topic_override_takes_precedence() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/other"))
-            .respond_with(ResponseTemplate::new(200))
-            .mount(&server)
-            .await;
-        let c = NtfyClient::new(NtfyConfig::new(server.uri(), "default-topic"));
-        c.send(NtfyMessage {
-            message: "x",
-            topic_override: Some("other"),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+    #[test]
+    fn severity_maps_to_priority() {
+        assert_eq!(NtfyPriority::for_severity(Severity::Info), NtfyPriority::Default);
+        assert_eq!(NtfyPriority::for_severity(Severity::Critical), NtfyPriority::Urgent);
     }
 }

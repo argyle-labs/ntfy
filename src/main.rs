@@ -1,28 +1,11 @@
-//! Dynamic (subprocess) entrypoint for the ntfy plugin.
-//!
-//! ntfy is a HYBRID plugin: it exposes its own `ntfy.*` `#[orca_tool]` surface,
-//! serves one notification endpoint per enabled db row, AND deploys/backs up
-//! the ntfy server itself as a `service` backend. The unified
-//! [`Plugin`](plugin_toolkit::plugin::Plugin) builder advertises all three
-//! facets from one binary — the `.tools(["ntfy."])` inventory, the
-//! `.service()` backend, plus the typed `.notify()` facet, which advertises
-//! one def per endpoint and routes `notify.__backend.<endpoint>.emit` to the
-//! resolved typed [`NtfyBackend`](ntfy::backend::NtfyBackend). The plugin
-//! hand-writes no op-string dispatch — the builder emits all wire glue.
-
 plugin_toolkit::instrument::bootstrap!();
 
-use plugin_toolkit::plugin::Plugin;
-
-// Force-link the `ntfy.` #[orca_tool] surface (a separate module from the
-// provider referenced below) so its inventory isn't dead-stripped at link time
-// (crate-level ref; a submodule `use` trips unused-import under -D warnings).
-use ntfy as _;
+use plugin_toolkit::plugin::PluginServer;
 
 fn main() -> plugin_toolkit::anyhow::Result<()> {
-    Plugin::named("ntfy")
-        .tools(["ntfy."])
-        .service(ntfy::NtfyServiceBackend::new("ntfy"))
+    PluginServer::named("ntfy", plugin_toolkit::plugin_version!())
+        .service(ntfy::NtfyService)
         .notify(ntfy::NtfyProvider)
+        .instance_config::<ntfy::NtfyInstance>()
         .serve()
 }
